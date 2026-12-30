@@ -97,8 +97,6 @@ const (
 	WriterBuffsize = 16 * 1024
 )
 
-type seqKey struct{}
-
 // RPCClient is interface that defines one client to call one server.
 type RPCClient interface {
 	Connect(network, address string) error
@@ -261,6 +259,12 @@ func (client *Client) IsShutdown() bool {
 // the same Call object. If done is nil, Go will allocate a new channel.
 // If non-nil, done must be buffered or Go will deliberately crash.
 func (client *Client) Go(ctx context.Context, servicePath, serviceMethod string, args any, reply any, done chan *Call) *Call {
+	return client.startCall(ctx, servicePath, serviceMethod, args, reply, done, nil)
+}
+
+// A synchronous caller supplies seq to identify its pending entry on cancellation.
+// Both registration and cancellation access it under client.mutex.
+func (client *Client) startCall(ctx context.Context, servicePath, serviceMethod string, args, reply any, done chan *Call, seq *uint64) *Call {
 	call := new(Call)
 	call.ServicePath = servicePath
 	call.ServiceMethod = serviceMethod
@@ -279,10 +283,6 @@ func (client *Client) Go(ctx context.Context, servicePath, serviceMethod string,
 			maps.Copy(dst, src)
 		}
 		call.Metadata = dst
-	}
-
-	if !share.IsShareContext(ctx) {
-		ctx = share.NewContext(ctx)
 	}
 
 	call.Args = args
@@ -307,7 +307,7 @@ func (client *Client) Go(ctx context.Context, servicePath, serviceMethod string,
 		log.Debugf("client.Go send request for %s.%s, args: %+v in case of client call", servicePath, serviceMethod, args)
 	}
 
-	go client.send(ctx, call)
+	go client.send(ctx, call, seq)
 
 	return call
 }
@@ -318,12 +318,8 @@ func (client *Client) Call(ctx context.Context, servicePath, serviceMethod strin
 }
 
 func (client *Client) call(ctx context.Context, servicePath, serviceMethod string, args any, reply any) error {
-	seq := new(uint64)
-
-	if sharedCtx, ok := ctx.(*share.Context); ok {
-		sharedCtx.SetValue(seqKey{}, seq)
-	} else {
-		ctx = context.WithValue(ctx, seqKey{}, seq)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	if share.Trace {
@@ -333,22 +329,20 @@ func (client *Client) call(ctx context.Context, servicePath, serviceMethod strin
 		}()
 	}
 
-	Done := client.Go(ctx, servicePath, serviceMethod, args, reply, make(chan *Call, 10)).Done
+	var seq uint64
+	call := client.startCall(ctx, servicePath, serviceMethod, args, reply, make(chan *Call, 10), &seq)
 
 	var err error
 	select {
 	case <-ctx.Done(): // cancel by context
 		client.mutex.Lock()
-		call := client.pending[*seq]
-		delete(client.pending, *seq)
-		client.mutex.Unlock()
-		if call != nil {
-			call.Error = ctx.Err()
-			call.done()
+		// Until send registers this call, sequence zero may belong to another request.
+		if client.pending[seq] == call {
+			delete(client.pending, seq)
 		}
-
+		client.mutex.Unlock()
 		return ctx.Err()
-	case call := <-Done:
+	case <-call.Done:
 		err = call.Error
 		meta := ctx.Value(share.ResMetaDataKey)
 		if meta != nil && len(call.ResMetadata) > 0 {
@@ -370,12 +364,6 @@ func (client *Client) call(ctx context.Context, servicePath, serviceMethod strin
 
 // SendRaw sends raw messages. You don't care args and replies.
 func (client *Client) SendRaw(ctx context.Context, r *protocol.Message) (map[string]string, []byte, error) {
-	if sharedCtx, ok := ctx.(*share.Context); ok {
-		sharedCtx.SetValue(seqKey{}, r.Seq())
-	} else {
-		ctx = context.WithValue(ctx, seqKey{}, r.Seq())
-	}
-
 	call := new(Call)
 	call.Raw = true
 	call.ServicePath = r.ServicePath
@@ -518,9 +506,14 @@ func urlencode(data map[string]string) string {
 	return buf.String()
 }
 
-func (client *Client) send(ctx context.Context, call *Call) {
+func (client *Client) send(ctx context.Context, call *Call, callSeq *uint64) {
 	// Register this call.
 	client.mutex.Lock()
+	// A synchronous caller may have already returned on cancellation.
+	if callSeq != nil && ctx.Err() != nil {
+		client.mutex.Unlock()
+		return
+	}
 	if client.shutdown || client.closing {
 		call.Error = ErrShutdown
 		client.mutex.Unlock()
@@ -548,11 +541,10 @@ func (client *Client) send(ctx context.Context, call *Call) {
 	seq := client.seq
 	client.seq++
 	client.pending[seq] = call
-	client.mutex.Unlock()
-
-	if cseq, ok := ctx.Value(seqKey{}).(*uint64); ok {
-		*cseq = seq
+	if callSeq != nil {
+		*callSeq = seq
 	}
+	client.mutex.Unlock()
 
 	// req := protocol.NewMessage()
 	req := protocol.NewMessage()
