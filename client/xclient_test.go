@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"fmt"
@@ -89,6 +90,67 @@ func TestXClient_IT(t *testing.T) {
 
 	if reply.C != 200 {
 		t.Fatalf("expect 200 but got %d", reply.C)
+	}
+}
+
+type delayedPrimary struct {
+	stubClient
+	err error
+}
+
+func (p *delayedPrimary) Go(ctx context.Context, sp, sm string, args, reply any, done chan *Call) *Call {
+	call := &Call{Reply: reply, Done: done, Error: p.err}
+	time.AfterFunc(3*time.Second, func() {
+		reply.(*Reply).C = 42
+		call.done()
+	})
+	return call
+}
+
+func TestFailbackupWhenBackupCannotStart(t *testing.T) {
+	primaryErr := errors.New("primary failed")
+	for _, tt := range []struct {
+		name       string
+		primaryErr error
+		timeout    time.Duration
+		wantErr    error
+		wantReply  int
+	}{
+		{"success", nil, 5 * time.Second, nil, 42},
+		{"primary error", primaryErr, 5 * time.Second, primaryErr, 0},
+		{"timeout", nil, 2 * time.Second, context.DeadlineExceeded, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				primary := &delayedPrimary{err: tt.primaryErr}
+				c := &xClient{
+					failMode:     Failbackup,
+					option:       Option{BackupLatency: time.Second},
+					cachedClient: map[string]RPCClient{"primary": primary},
+					// Call and the first Go select the primary. The backup finds no server.
+					selector: &roundRobinSelector{servers: []string{"primary", "primary", ""}},
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), tt.timeout)
+				defer cancel()
+				var reply Reply
+				err := c.Call(ctx, "Mul", &Args{A: 6, B: 7}, &reply)
+				if err != tt.wantErr || reply.C != tt.wantReply {
+					t.Fatalf("got (%v, %d), want (%v, %d)", err, reply.C, tt.wantErr, tt.wantReply)
+				}
+				if c.cachedClient["primary"] != primary {
+					t.Fatal("failed backup evicted the primary")
+				}
+			})
+		})
+	}
+}
+
+func TestFailbackupWhenNeitherCallStarts(t *testing.T) {
+	c := &xClient{failMode: Failbackup, selector: &roundRobinSelector{}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.Call(ctx, "Mul", &Args{}, &Reply{}); err != ErrXClientNoServer {
+		t.Fatalf("got %v, want %v", err, ErrXClientNoServer)
 	}
 }
 
