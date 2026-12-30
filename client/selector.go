@@ -143,7 +143,20 @@ func (s *weightedRoundRobinSelector) UpdateServer(servers map[string]string) {
 func (s *weightedRoundRobinSelector) buildRing() {
 	s.totalWeight = 0
 	for _, w := range s.servers {
+		if w.Weight < 0 {
+			w.Weight = 0
+		}
 		s.totalWeight += w.Weight
+	}
+	if s.totalWeight == 0 && len(s.servers) > 0 {
+		// No server has a positive weight (for example, every server
+		// advertises weight=0 in its metadata). Fall back to equal
+		// weights instead of building an empty ring, which would
+		// leave s.rr nil and panic in Select.
+		for _, w := range s.servers {
+			w.Weight = 1
+		}
+		s.totalWeight = len(s.servers)
 	}
 	s.rr = ring.New(s.totalWeight)
 	for i := 0; i < s.totalWeight; i++ {
