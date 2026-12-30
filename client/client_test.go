@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	testutils "github.com/smallnest/rpcx/_testutils"
@@ -51,6 +52,51 @@ func (t *Bidirectional) Mul(ctx context.Context, args *Args, reply *Reply) error
 	reply.C = args.A * args.B
 	t.SendMessage(conn, "test_service_path", "test_service_method", nil, []byte("abcde"))
 	return nil
+}
+
+func TestClientCancelOnlyOwnCall(t *testing.T) {
+	for _, when := range []string{"before registration", "after registration"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := NewClient(DefaultOption)
+				conn, peer := net.Pipe()
+				defer func() {
+					_ = conn.Close()
+					_ = peer.Close()
+				}()
+				c.Conn = conn
+
+				// Read the first request without replying, keeping sequence zero pending.
+				first := c.Go(context.Background(), "Arith", "Mul", &Args{}, &Reply{}, make(chan *Call, 1))
+				if err := protocol.NewMessage().Decode(peer); err != nil {
+					t.Fatal(err)
+				}
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if when == "before registration" {
+					cancel()
+				}
+				result := make(chan error, 1)
+				go func() { result <- c.Call(ctx, "Arith", "Mul", &Args{}, &Reply{}) }()
+				if when == "after registration" {
+					synctest.Wait()
+					if c.pending[1] == nil {
+						t.Fatal("second call was not registered")
+					}
+					cancel()
+				}
+
+				if err := <-result; err != context.Canceled {
+					t.Fatalf("got %v, want context.Canceled", err)
+				}
+				synctest.Wait()
+				if len(c.pending) != 1 || c.pending[0] != first {
+					t.Fatal("only the first call should still be pending")
+				}
+			})
+		})
+	}
 }
 
 func TestClient_IT(t *testing.T) {
