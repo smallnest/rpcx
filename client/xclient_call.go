@@ -195,12 +195,10 @@ func (c *xClient) Call(ctx context.Context, serviceMethod string, args any, repl
 
 		}
 		_, err2 := c.Go(ctx, serviceMethod, args, reply2, call2)
-		if err2 != nil {
-			if uncoverError(err2) {
-				c.removeClient(k, c.servicePath, serviceMethod, client)
-			}
-			err = err1
-			return err
+		// A failed start never sends on its done channel. If either call
+		// started, wait for its result or cancellation below.
+		if err1 != nil && err2 != nil {
+			return err1
 		}
 
 		select {
