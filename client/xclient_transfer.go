@@ -95,7 +95,7 @@ loop:
 		}
 	}
 
-	return nil
+	return err
 }
 
 func (c *xClient) DownloadFile(ctx context.Context, requestFileName string, saveTo io.Writer, meta map[string]string) error {
