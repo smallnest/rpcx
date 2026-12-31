@@ -41,7 +41,9 @@ type FileTransfer struct {
 	service             *FileTransferService
 
 	startOnce sync.Once
+	stopOnce  sync.Once
 
+	mu   sync.Mutex // protects ln
 	ln   net.Listener
 	done chan struct{}
 }
@@ -59,6 +61,7 @@ func NewFileTransfer(addr string, handler FileTransferHandler, downloadFileHandl
 		handler:             handler,
 		downloadFileHandler: downloadFileHandler,
 		cachedTokens:        cachedTokens,
+		done:                make(chan struct{}),
 	}
 
 	fi.service = &FileTransferService{
@@ -137,7 +140,12 @@ func (s *FileTransfer) start() error {
 	if err != nil {
 		return err
 	}
+	// Stop() may have been called before the listener was ready
+	defer ln.Close()
+
+	s.mu.Lock()
 	s.ln = ln
+	s.mu.Unlock()
 
 	var tempDelay time.Duration
 
@@ -212,7 +220,10 @@ func (s *FileTransfer) start() error {
 }
 
 func (s *FileTransfer) Stop() error {
-	close(s.done)
+	s.stopOnce.Do(func() { close(s.done) })
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	// notify Accept() to return
 	if s.ln != nil {
 		s.ln.Close()
