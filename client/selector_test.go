@@ -149,3 +149,27 @@ func BenchmarkWeightedRoundRobinSelector_Select(b *testing.B) {
 //		t.Errorf("expected %d but got %d", 3, len(servers))
 //	}
 //}
+
+func TestWeightedRoundRobinSelector_NonPositiveWeights(t *testing.T) {
+	ctx := context.Background()
+
+	// All weights zero: Select must not panic and must still return servers.
+	servers := map[string]string{"ServerA": "weight=0", "ServerB": "weight=0"}
+	s := newWeightedRoundRobinSelector(servers)
+	seen := make(map[string]int)
+	for range 2 {
+		seen[s.Select(ctx, "", "", nil)]++
+	}
+	if seen["ServerA"] != 1 || seen["ServerB"] != 1 {
+		t.Errorf("expected each server once with all-zero weights, got %v", seen)
+	}
+
+	// A negative weight must not break selection of the other servers.
+	servers = map[string]string{"ServerA": "weight=-3", "ServerB": "weight=1"}
+	s = newWeightedRoundRobinSelector(servers)
+	for range 4 {
+		if got := s.Select(ctx, "", "", nil); got != "ServerB" {
+			t.Errorf("expected ServerB with negative weight on ServerA, got %q", got)
+		}
+	}
+}
