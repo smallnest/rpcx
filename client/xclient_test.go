@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -151,6 +152,73 @@ func TestFailbackupWhenNeitherCallStarts(t *testing.T) {
 	defer cancel()
 	if err := c.Call(ctx, "Mul", &Args{}, &Reply{}); err != ErrXClientNoServer {
 		t.Fatalf("got %v, want %v", err, ErrXClientNoServer)
+	}
+}
+
+// The server accepts every connection and drops it once a request arrives, so
+// redialing works but no attempt gets a reply.
+func TestSendRawReturnsErrorWhenEveryAttemptFails(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = conn.Read(make([]byte, 1))
+				_ = conn.Close()
+			}()
+		}
+	}()
+
+	for _, failMode := range []FailMode{Failfast, Failtry, Failover} {
+		t.Run(failMode.String(), func(t *testing.T) {
+			d, err := NewPeer2PeerDiscovery("tcp@"+ln.Addr().String(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			xclient := NewXClient("Arith", failMode, RandomSelect, d, DefaultOption)
+			defer xclient.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _, err = xclient.SendRaw(ctx, protocol.NewMessage())
+			if err == nil || contextCanceled(err) {
+				t.Fatalf("got %v, want a connection error", err)
+			}
+		})
+	}
+}
+
+type rawClient struct {
+	stubClient
+	payload []byte
+	err     error
+}
+
+func (c *rawClient) SendRaw(ctx context.Context, r *protocol.Message) (map[string]string, []byte, error) {
+	return nil, c.payload, c.err
+}
+
+func TestSendRawFailoverUsesNextServer(t *testing.T) {
+	c := &xClient{
+		failMode: Failover,
+		option:   Option{Retries: 1},
+		Plugins:  &pluginContainer{},
+		selector: &roundRobinSelector{servers: []string{"s1", "s2"}},
+		cachedClient: map[string]RPCClient{
+			"s1": &rawClient{err: errors.New("connection lost")},
+			"s2": &rawClient{payload: []byte("pong")},
+		},
+	}
+	_, payload, err := c.SendRaw(context.Background(), protocol.NewMessage())
+	if err != nil || string(payload) != "pong" {
+		t.Fatalf("got (%q, %v), want (\"pong\", nil)", payload, err)
 	}
 }
 
