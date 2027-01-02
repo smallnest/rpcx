@@ -39,7 +39,9 @@ type StreamService struct {
 	cachedTokens  *lru.Cache
 
 	startOnce sync.Once
+	stopOnce  sync.Once
 
+	mu   sync.Mutex // protects ln
 	ln   net.Listener
 	done chan struct{}
 }
@@ -53,6 +55,7 @@ func NewStreamService(addr string, streamHandler StreamHandler, acceptor StreamA
 		handler:      streamHandler,
 		cachedTokens: cachedTokens,
 		acceptor:     acceptor,
+		done:         make(chan struct{}),
 	}
 
 	return fi
@@ -109,7 +112,12 @@ func (s *StreamService) start() error {
 	if err != nil {
 		return err
 	}
+	// Stop() may have been called before the listener was ready
+	defer ln.Close()
+
+	s.mu.Lock()
 	s.ln = ln
+	s.mu.Unlock()
 
 	var tempDelay time.Duration
 
@@ -178,7 +186,10 @@ func (s *StreamService) start() error {
 }
 
 func (s *StreamService) Stop() error {
-	close(s.done)
+	s.stopOnce.Do(func() { close(s.done) })
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.ln != nil {
 		s.ln.Close()
 	}
